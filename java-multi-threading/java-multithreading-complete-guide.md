@@ -10,22 +10,25 @@
 4. [Creating Threads](#4-creating-threads)
 5. [Thread Methods — `sleep`, `join`, `yield`, `interrupt`](#5-thread-methods)
 6. [The Memory Visibility Problem — `volatile` & Happens-Before](#6-volatile--happens-before)
-7. [`synchronized` Keyword — Intrinsic Locks](#7-synchronized--intrinsic-locks)
-8. [`wait()`, `notify()`, `notifyAll()`](#8-wait-notify-notifyall)
-9. [`ReentrantLock`, `ReadWriteLock`, `StampedLock`](#9-reentrantlock-readwritelock-stampedlock)
-10. [Executor Framework — `ExecutorService`, `ThreadPoolExecutor`](#10-executor-framework)
-11. [`Callable` and `Future`](#11-callable-and-future)
-12. [`CompletableFuture` — Async Non-Blocking Pipelines](#12-completablefuture)
-13. [Synchronization Utilities](#13-synchronization-utilities)
-14. [Atomic Classes & CAS](#14-atomic-classes--cas)
-15. [Thread-Safe Collections](#15-thread-safe-collections)
-16. [`ThreadLocal`](#16-threadlocal)
-17. [`ForkJoinPool` and Work Stealing](#17-forkjoinpool--work-stealing)
-18. [Deadlock, Livelock, Starvation](#18-deadlock-livelock-starvation)
-19. [Virtual Threads — Project Loom (Java 21)](#19-virtual-threads--project-loom)
-20. [Common Interview Questions (Q&A)](#20-common-interview-questions)
-21. [Common Pitfalls & Gotchas](#21-common-pitfalls--gotchas)
-22. [Quick Revision Summary](#22-quick-revision-summary)
+7. [Safe Publication Idioms](#7-safe-publication-idioms)
+8. [`synchronized` Keyword — Intrinsic Locks](#8-synchronized--intrinsic-locks)
+9. [JVM Lock Internals — Biased, Thin, Fat Locks](#9-jvm-lock-internals)
+10. [`wait()`, `notify()`, `notifyAll()`](#10-wait-notify-notifyall)
+11. [`ReentrantLock`, `ReadWriteLock`, `StampedLock`](#11-reentrantlock-readwritelock-stampedlock)
+12. [`AbstractQueuedSynchronizer` (AQS)](#12-abstractqueuedsynchronizer-aqs)
+13. [Executor Framework — `ExecutorService`, `ThreadPoolExecutor`](#13-executor-framework)
+14. [`Callable` and `Future`](#14-callable-and-future)
+15. [`CompletableFuture` — Async Non-Blocking Pipelines](#15-completablefuture)
+16. [Synchronization Utilities](#16-synchronization-utilities)
+17. [Atomic Classes & CAS](#17-atomic-classes--cas)
+18. [Thread-Safe Collections](#18-thread-safe-collections)
+19. [`ThreadLocal`](#19-threadlocal)
+20. [`ForkJoinPool` and Work Stealing](#20-forkjoinpool--work-stealing)
+21. [Deadlock, Livelock, Starvation](#21-deadlock-livelock-starvation)
+22. [Virtual Threads — Project Loom (Java 21)](#22-virtual-threads--project-loom)
+23. [Common Interview Questions (Q&A)](#23-common-interview-questions)
+24. [Common Pitfalls & Gotchas](#24-common-pitfalls--gotchas)
+25. [Quick Revision Summary](#25-quick-revision-summary)
 
 ---
 
@@ -765,7 +768,106 @@ Key happens-before rules:
 
 ---
 
-## 7. `synchronized` — Intrinsic Locks
+## 7. Safe Publication Idioms
+
+**Safe publication** means making an object visible to other threads such that they see it in a **fully-constructed, non-broken** state. If you publish an object unsafely, another thread can observe a **partially constructed object** — one where the constructor hasn't finished writing all its fields (due to instruction reordering, since the JMM allows the reference to `this` to escape before the constructor completes).
+
+### The Unsafe Publication Bug
+
+```java
+public class Holder {
+    private int value;
+    public Holder(int value) { this.value = value; }
+}
+
+// BAD: field is not final/volatile, and reference is shared without synchronization
+class UnsafeHolderPublisher {
+    public static Holder holder; // no volatile!
+
+    public static void publish() {
+        holder = new Holder(42); // reordering: reference can be visible BEFORE constructor writes 'value'
+    }
+}
+
+// Another thread reading UnsafeHolderPublisher.holder concurrently
+// could see a non-null reference whose 'value' field is still 0 (the default)!
+```
+
+This is exactly the bug behind pre-Java-5 **Double-Checked Locking** (see [Q2 in Common Interview Questions](#23-common-interview-questions)) — the object reference gets published before the constructor finishes.
+
+### The 4 Standard Safe Publication Idioms
+
+| # | Idiom | How it works |
+|---|---|---|
+| 1 | **Static initializer** | `public static Holder h = new Holder(42);` run by the JVM's class-loading lock — guaranteed safe. |
+| 2 | **`volatile` field** | Writes to a `volatile` reference happen-before subsequent reads — the fully-built object is what gets seen. |
+| 3 | **`final` field** | The JMM guarantees that if an object is constructed correctly (no `this` escape), a `final` field's value is visible to any thread that obtains a reference to the object after the constructor finishes. |
+| 4 | **Synchronized access** | Storing the reference inside a `synchronized` block/method, read via the same lock — the monitor's happens-before edge covers publication. |
+| 5 | **Thread-safe collection** | Putting the object into a `ConcurrentHashMap`, `BlockingQueue`, or similar — the collection's internal synchronization safely publishes it to whoever retrieves it. |
+
+```java
+// Idiom 1: static initializer — safe, no synchronization needed
+public class Config {
+    public static final Config INSTANCE = new Config(); // JVM guarantees safe publication
+}
+
+// Idiom 2: volatile reference
+public class Holder {
+    private volatile Object cached; // fully-built object visible on read
+    public void publish(Object o) { cached = o; }
+}
+
+// Idiom 3: final fields inside the published object
+public class Point {
+    private final int x, y; // safely published as long as 'this' doesn't escape the constructor
+    public Point(int x, int y) { this.x = x; this.y = y; }
+}
+
+// Idiom 4: synchronized read/write
+public class SafeHolder {
+    private Holder holder;
+    public synchronized void publish(Holder h) { holder = h; }
+    public synchronized Holder get() { return holder; }
+}
+
+// Idiom 5: thread-safe collection
+private final BlockingQueue<Order> queue = new LinkedBlockingQueue<>();
+public void publish(Order o) { queue.put(o); } // safe hand-off to consumer thread
+```
+
+### The "`this` Escape" Trap
+
+Never let `this` escape during construction — e.g., registering a listener, starting a thread, or passing `this` to another object from inside the constructor. Another thread could see the object before it's fully initialized.
+
+```java
+// BAD — 'this' escapes before construction finishes
+public class EventListener {
+    public EventListener(EventBus bus) {
+        bus.register(this); // another thread may invoke a method on 'this' RIGHT NOW, before fields below are set
+        this.name = "listener";
+    }
+    private String name;
+}
+
+// GOOD — finish construction first, publish afterward
+public class EventListener {
+    private final String name;
+    public EventListener() {
+        this.name = "listener";
+    }
+    public void registerWith(EventBus bus) {
+        bus.register(this); // safe: constructor already completed
+    }
+}
+```
+
+### Quick Rule of Thumb
+
+If an object is **immutable** (all fields `final`, no setters, no `this` escape) it is **always safely published** as long as the reference itself is shared via one of the 5 idioms above. This is why immutability is the simplest way to achieve thread safety.
+
+---
+
+## 8. `synchronized` — Intrinsic Locks
 
 Every Java object has an **intrinsic lock** (monitor). `synchronized` uses this lock to ensure mutual exclusion.
 
@@ -853,7 +955,66 @@ public synchronized void methodB() {
 
 ---
 
-## 8. `wait()`, `notify()`, `notifyAll()`
+## 9. JVM Lock Internals
+
+Modern JVMs (HotSpot) don't naively use an OS mutex for every `synchronized` block — that would be far too slow. Instead, every object header contains a **mark word** that tracks the lock's current state, and the JVM transitions through increasingly heavyweight lock representations only as contention increases. This is why `synchronized` is often just as fast as `ReentrantLock` in practice.
+
+### Lock State Escalation
+
+```
+No lock  →  Biased Lock  →  Thin Lock (Lightweight)  →  Fat Lock (Heavyweight/OS Monitor)
+            (uncontended,      (CAS-based spin lock)      (OS-level mutex, threads parked)
+             single thread)
+```
+
+| State | When used | Mechanism | Cost |
+|---|---|---|---|
+| **Biased locking** | One thread repeatedly locks/unlocks the same object, no other thread ever contends | Object header is "biased" toward that thread's ID; re-entering the lock is just an ID check, no CAS at all | Cheapest — near zero overhead |
+| **Thin lock (lightweight)** | A second thread tries to acquire while uncontended, or biased assumption breaks | CAS operation to swap the mark word; thread **spins** briefly instead of blocking | Cheap — a few CAS ops, no OS call |
+| **Fat lock (heavyweight)** | Thread spins/retries and still can't get the lock — real contention | Lock **inflates** to a full OS-level monitor; losing threads are **parked** (descheduled) by the OS | Expensive — context switch, OS scheduler involved |
+
+> Note: Biased locking was **disabled by default and deprecated in Java 15+** (JEP 374) because modern workloads (especially frameworks using lots of short-lived locks, like `ConcurrentHashMap` internals) made the "single owner thread" assumption rarely hold, and the retraction/bias-revocation cost outweighed the benefit. Today's HotSpot mostly relies on thin locks with **adaptive spinning**.
+
+### Adaptive Spinning
+
+Instead of immediately parking a thread that can't get a fat lock, the JVM lets it **spin** (busy-wait) for a short, dynamically-tuned duration — betting that the lock will be released soon (critical sections are usually short). If spinning succeeds often for a given lock, the JVM spins longer next time; if it keeps failing, it reduces spin time and parks sooner. This avoids expensive context switches for short critical sections while not wasting CPU on long ones.
+
+### Lock Coarsening & Lock Elision
+
+The JIT compiler applies two key optimizations:
+
+- **Lock coarsening**: If a thread acquires/releases the *same* lock multiple times in adjacent code (e.g., in a loop, or repeated `StringBuffer.append()` calls), the JIT merges them into a single wider `synchronized` block to avoid the repeated lock/unlock overhead.
+
+```java
+// Source code
+for (int i = 0; i < 3; i++) {
+    synchronized (lock) { list.add(i); }
+}
+// JIT may coarsen this into:
+synchronized (lock) {
+    for (int i = 0; i < 3; i++) { list.add(i); }
+}
+```
+
+- **Lock elision (via escape analysis)**: If the JIT proves an object **never escapes the current thread** (e.g., a local `StringBuffer` that's never passed elsewhere), it removes the `synchronized` overhead entirely — since no other thread could ever contend for that lock.
+
+```java
+public String buildGreeting(String name) {
+    StringBuffer sb = new StringBuffer(); // synchronized methods internally, but never escapes this method
+    sb.append("Hello, ").append(name);
+    return sb.toString(); // JIT can elide all internal locking — proven single-threaded access
+}
+```
+
+### Why This Matters for Interviews
+
+- "Is `synchronized` slow?" — No, not inherently. Uncontended `synchronized` is nearly free due to biased/thin locking; it only gets expensive under real contention (fat lock + OS parking).
+- "Why did `synchronized` performance improve over the years without code changes?" — Because HotSpot's lock implementation (adaptive spinning, lock coarsening, elision) has matured across JDK versions; the same source code gets progressively cheaper locking.
+- Object header layout (mark word holding hash code, GC age, and lock state) is why every Java object has a small fixed memory overhead even without any fields.
+
+---
+
+## 10. `wait()`, `notify()`, `notifyAll()`
 
 These are **Object methods** used for inter-thread communication via the monitor.
 
@@ -917,7 +1078,7 @@ if (queue.isEmpty()) {
 
 ---
 
-## 9. `ReentrantLock`, `ReadWriteLock`, `StampedLock`
+## 11. `ReentrantLock`, `ReadWriteLock`, `StampedLock`
 
 `java.util.concurrent.locks` package provides explicit lock objects with more features than `synchronized`.
 
@@ -1408,7 +1569,96 @@ public class FlightSeatMap {
 
 ---
 
-## 10. Executor Framework
+## 12. `AbstractQueuedSynchronizer` (AQS)
+
+`AbstractQueuedSynchronizer` (in `java.util.concurrent.locks`) is the **internal framework** that powers almost every synchronizer in `java.util.concurrent`: `ReentrantLock`, `ReentrantReadWriteLock`, `Semaphore`, `CountDownLatch`, and `ThreadPoolExecutor`'s worker locking. Understanding AQS explains *how* these classes work under the hood — a common senior-level interview question.
+
+### The Core Idea
+
+AQS maintains two things:
+1. **A single `volatile int state`** — the meaning of this integer is defined by the subclass (e.g., `0`/`1` for a lock, remaining permits for a `Semaphore`, countdown value for `CountDownLatch`).
+2. **A FIFO wait queue (CLH variant)** — a doubly linked list of waiting threads. Threads that can't acquire the synchronizer are wrapped in a `Node` and enqueued instead of being handled by the OS scheduler directly.
+
+```java
+// Simplified mental model of AQS internals
+public abstract class AbstractQueuedSynchronizer {
+    private volatile int state;          // subclass-defined meaning
+    private Node head, tail;             // CLH queue of waiting threads
+
+    protected final int getState() { return state; }
+    protected final boolean compareAndSetState(int expect, int update) {
+        return unsafe.compareAndSwapInt(this, stateOffset, expect, update); // CAS, no lock needed
+    }
+    // Subclasses override these hooks:
+    protected boolean tryAcquire(int arg) { throw new UnsupportedOperationException(); }
+    protected boolean tryRelease(int arg) { throw new UnsupportedOperationException(); }
+}
+```
+
+### How `ReentrantLock` Is Built on AQS
+
+```java
+class SimplifiedReentrantLock {
+    // A minimal, illustrative version of ReentrantLock's internal Sync class
+    static class Sync extends AbstractQueuedSynchronizer {
+        @Override
+        protected boolean tryAcquire(int acquires) {
+            if (compareAndSetState(0, 1)) {         // CAS: 0 = unlocked -> 1 = locked
+                setExclusiveOwnerThread(Thread.currentThread());
+                return true;
+            }
+            if (Thread.currentThread() == getExclusiveOwnerThread()) { // reentrant call
+                setState(getState() + 1);            // no CAS needed, current thread already owns it
+                return true;
+            }
+            return false; // lock held by someone else — caller gets queued
+        }
+
+        @Override
+        protected boolean tryRelease(int releases) {
+            int newState = getState() - releases;
+            if (newState == 0) {
+                setExclusiveOwnerThread(null);
+                setState(0);
+                return true; // fully released, next queued thread can be woken
+            }
+            setState(newState); // still held (nested reentrant call), not fully released yet
+            return false;
+        }
+    }
+
+    private final Sync sync = new Sync();
+    public void lock() { sync.acquire(1); }     // acquire() is provided by AQS, calls tryAcquire() + queues if it fails
+    public void unlock() { sync.release(1); }   // release() is provided by AQS, calls tryRelease() + wakes next queued thread
+}
+```
+
+`AQS.acquire(int)` (final, provided by the framework) does the heavy lifting: call `tryAcquire()`; if it fails, wrap the thread in a `Node`, enqueue it via CAS on the tail pointer, then **park** the thread (via `LockSupport.park()`) until the head of the queue releases and unparks it.
+
+### Exclusive vs Shared Mode
+
+AQS supports two acquisition modes:
+
+| Mode | Meaning | Used by |
+|---|---|---|
+| **Exclusive** | Only one thread can hold the synchronizer at a time | `ReentrantLock`, write-lock of `ReentrantReadWriteLock` |
+| **Shared** | Multiple threads can hold it simultaneously | `Semaphore` (N permits), `CountDownLatch` (all waiters released together), read-lock of `ReentrantReadWriteLock` |
+
+`CountDownLatch` uses shared mode with `state` = the count: `countDown()` decrements `state` via CAS until it hits `0`, at which point `tryAcquireShared()` succeeds for all waiting threads and they're released together.
+
+`Semaphore` uses shared mode with `state` = available permits: `acquire()` does `tryAcquireShared` (CAS-decrement if `state > 0`, else queue); `release()` does a CAS-increment and wakes a queued thread.
+
+### Why AQS Exists (Design Rationale)
+
+Before AQS (pre-Java 5), every synchronizer had to hand-roll its own wait queue and state management, each with subtle correctness bugs. AQS factors out the **hard, error-prone parts** (CAS-based state management, FIFO queuing, parking/unparking, handling interruption and timeouts) into one heavily-tested base class. Subclasses only need to define what "acquire" and "release" mean for their `state` semantics via `tryAcquire`/`tryRelease` (or the shared-mode equivalents).
+
+### Quick Interview Answer
+
+> "`ReentrantLock` doesn't implement its own locking logic from scratch — it delegates to an internal `Sync` class that extends `AbstractQueuedSynchronizer`. AQS holds a `volatile int state` (0 = unlocked, N = reentrancy count) updated via CAS, plus a CLH-style FIFO queue of parked threads. `lock()` calls `tryAcquire()`; if the CAS fails, the thread is queued and parked via `LockSupport.park()` until the lock is released and it's unparked. `Semaphore` and `CountDownLatch` reuse the same framework in **shared mode**, just with different meanings for `state`."
+
+---
+
+## 13. Executor Framework
 
 Never create threads manually in production — use the Executor framework. It manages thread lifecycle, pooling, and queuing.
 
@@ -1513,7 +1763,7 @@ try {
 
 ---
 
-## 11. `Callable` and `Future`
+## 14. `Callable` and `Future`
 
 ### Why `Callable`?
 
@@ -1682,7 +1932,7 @@ These are exactly the problems `CompletableFuture` was built to solve.
 
 ---
 
-## 12. `CompletableFuture` — Non-Blocking Async Pipelines
+## 15. `CompletableFuture` — Non-Blocking Async Pipelines
 
 ### What Is It, and Why Did It Come?
 
@@ -1987,7 +2237,7 @@ public Dashboard getDashboard(@PathVariable String userId) {
 
 ---
 
-## 13. Synchronization Utilities
+## 16. Synchronization Utilities
 
 ### `CountDownLatch` — Wait for N events to complete
 
@@ -2131,7 +2381,7 @@ executor.submit(() -> {
 
 ---
 
-## 14. Atomic Classes & CAS
+## 17. Atomic Classes & CAS
 
 ### The Problem with `volatile` for Compound Operations
 
@@ -2370,7 +2620,7 @@ Use `LongAdder` over `AtomicLong` when the counter is updated by many threads bu
 
 ---
 
-## 15. Thread-Safe Collections
+## 18. Thread-Safe Collections
 
 ### `ConcurrentHashMap`
 
@@ -2581,7 +2831,7 @@ Lock-free, non-blocking queue based on CAS. Use for high-throughput, non-blockin
 
 ---
 
-## 16. `ThreadLocal`
+## 19. `ThreadLocal`
 
 ### What is it?
 
@@ -2651,7 +2901,7 @@ child.start();
 
 ---
 
-## 17. `ForkJoinPool` & Work Stealing
+## 20. `ForkJoinPool` & Work Stealing
 
 ### Purpose
 
@@ -2738,7 +2988,7 @@ custom.submit(() ->
 
 ---
 
-## 18. Deadlock, Livelock, Starvation
+## 21. Deadlock, Livelock, Starvation
 
 ### Deadlock
 
@@ -2833,6 +3083,18 @@ A thread is perpetually denied CPU time because other threads always get priorit
 
 ---
 
+### Quick Comparison — Deadlock vs Livelock vs Starvation
+
+| Aspect | Deadlock | Livelock | Starvation |
+|---|---|---|---|
+| Thread state | BLOCKED/WAITING (stuck) | RUNNABLE (busy but stuck) | RUNNABLE, but rarely scheduled/wins the lock |
+| Progress | None — threads frozen forever | None — threads keep changing state but never finish | Slow — the thread eventually *might* proceed, just very late |
+| CPU usage | Low (threads parked) | High (threads spin/retry) | Normal (thread just loses out repeatedly) |
+| Typical cause | Circular wait on locks | Threads too "polite," both back off for each other | Low priority thread, unfair lock, or long-held lock by others |
+| Typical fix | Lock ordering, `tryLock` with timeout | Randomized backoff | Fair locks, shorter critical sections |
+
+---
+
 ### Detecting Deadlocks Programmatically
 
 ```java
@@ -2850,7 +3112,7 @@ Also: `jstack <pid>` in the terminal — prints all thread stacks and deadlock d
 
 ---
 
-## 19. Virtual Threads — Project Loom (Java 21)
+## 22. Virtual Threads — Project Loom (Java 21)
 
 ### The Problem Virtual Threads Solve — Start Here
 
@@ -3326,7 +3588,7 @@ ScopedValue.where(REQUEST_ID, "req-42").run(() -> {
 
 ---
 
-## 20. Common Interview Questions
+## 23. Common Interview Questions
 
 ### Q1: What is the difference between `synchronized` and `ReentrantLock`?
 
@@ -3448,7 +3710,25 @@ Solution: `AtomicStampedReference<V>` — pairs the value with an integer stamp 
 
 ---
 
-## 21. Common Pitfalls & Gotchas
+### Q11: How is `ReentrantLock` implemented internally?
+
+It delegates to an internal `Sync` class extending `AbstractQueuedSynchronizer` (AQS). AQS holds a `volatile int state` (reentrancy count, 0 = unlocked) updated via CAS, plus a CLH-style FIFO queue. `lock()` calls `tryAcquire()`; on failure the thread is queued and parked (`LockSupport.park()`) until woken by the releasing thread. `Semaphore` and `CountDownLatch` reuse the same AQS framework in **shared mode** with a different meaning for `state`. See [section 12](#12-abstractqueuedsynchronizer-aqs).
+
+---
+
+### Q12: Is `synchronized` slower than `ReentrantLock`?
+
+Not inherently. HotSpot escalates `synchronized` through lock states — biased (near-free, deprecated since Java 15), thin/lightweight (CAS + adaptive spinning), and fat/heavyweight (OS-level monitor, only under real contention). Uncontended `synchronized` is essentially free. The JIT also applies **lock coarsening** (merging adjacent lock/unlock pairs) and **lock elision** (removing locks entirely via escape analysis when an object never leaves one thread). `ReentrantLock` only wins when you need `tryLock`, fairness, interruptible acquisition, or multiple `Condition`s. See [section 9](#9-jvm-lock-internals).
+
+---
+
+### Q13: What does "safe publication" mean, and how do you achieve it?
+
+Safe publication means another thread sees an object in a fully-constructed state, not a partially-initialized one (possible due to instruction reordering / `this` escaping the constructor). The 4 standard idioms: (1) static initializer, (2) `volatile` field, (3) `final` fields on an immutable object, (4) synchronized read/write, (5) storing the reference in a thread-safe collection (`ConcurrentHashMap`, `BlockingQueue`). Immutable objects (all `final` fields, no `this` escape) are always safely published once shared via any of these. See [section 7](#7-safe-publication-idioms).
+
+---
+
+## 24. Common Pitfalls & Gotchas
 
 1. **Calling `start()` twice on a Thread** — throws `IllegalThreadStateException`. A thread can only be started once.
 
@@ -3484,9 +3764,11 @@ Solution: `AtomicStampedReference<V>` — pairs the value with an integer stamp 
 
 14. **Large `CopyOnWriteArrayList` with frequent writes** — each write copies the entire array. O(n) per write. Only suitable for read-heavy, small collections.
 
+15. **Letting `this` escape during construction** — passing `this` to another object/thread/listener inside a constructor lets other threads observe a partially-initialized object. Finish construction first, publish the reference afterward.
+
 ---
 
-## 22. Quick Revision Summary
+## 25. Quick Revision Summary
 
 - **Thread states**: NEW → RUNNABLE ↔ BLOCKED/WAITING/TIMED_WAITING → TERMINATED.
 - **`volatile`**: visibility + happens-before, NOT atomicity for compound ops.
@@ -3503,3 +3785,6 @@ Solution: `AtomicStampedReference<V>` — pairs the value with an integer stamp 
 - **`ForkJoinPool`**: work-stealing for recursive divide-and-conquer; backs parallel streams.
 - **Deadlock prevention**: consistent lock ordering or `tryLock` with timeout.
 - **Virtual threads (Java 21)**: millions of lightweight threads; JVM unmounts on blocking I/O; avoid `synchronized` (causes pinning).
+- **Safe publication**: static initializer, `volatile`, `final` fields (immutability), synchronized access, or thread-safe collections — never let `this` escape during construction.
+- **JVM lock internals**: `synchronized` escalates biased (deprecated Java 15+) → thin/lightweight (CAS + adaptive spinning) → fat/heavyweight (OS monitor); JIT also applies lock coarsening and lock elision.
+- **AQS**: the `volatile int state` + CLH queue framework behind `ReentrantLock`, `Semaphore`, `CountDownLatch`; exclusive mode for locks, shared mode for permit/countdown-style synchronizers.
