@@ -266,6 +266,13 @@ public class Product {
 @GeneratedValue(strategy = GenerationType.UUID)
 private UUID id;
 
+// UUID v7 / TSID — modern alternative: time-ordered, so B-Tree index locality
+// stays sequential (unlike random UUIDv4, which causes index page splits/fragmentation
+// under heavy insert load). Libraries: com.github.f4b6a3:uuid-creator, hypersistence-tsid.
+@Id
+@Tsid   // Hibernate 6.2+ built-in annotation — generates a time-sortable 64-bit id
+private Long id;
+
 // Custom generator
 @Id
 @GeneratedValue(generator = "custom-sku-generator")
@@ -649,6 +656,18 @@ double hitRatio = (double) secondLevelHitCount /
                   (secondLevelHitCount + secondLevelMissCount);
 ```
 
+### Second-Level Cache Provider Comparison
+
+| Provider | Distributed? | Notes |
+|----------|--------------|-------|
+| **Ehcache** (via JCache/JSR-107) | Optional (Terracotta) | Most common default choice; disk overflow support |
+| **Caffeine** | No — local JVM heap only | Fastest, simplest; not suitable for multi-instance apps without external sync |
+| **Redis** (via `hibernate-redis` or custom `RegionFactory`) | Yes | Best for horizontally-scaled apps — all instances share one cache |
+| **Hazelcast** | Yes (embedded or client-server) | Distributed, also usable as a general in-memory data grid beyond Hibernate |
+| **Infinispan** | Yes | JBoss/Red Hat ecosystem, strong clustering support |
+
+> **Interview tip:** In a multi-instance (horizontally scaled) deployment, a local-only cache (Caffeine, or Ehcache without clustering) means each instance has its **own** second-level cache — instance A updating a row does not invalidate instance B's stale cached copy. Either use a distributed cache provider (Redis/Hazelcast/Infinispan) or accept eventual staleness with a short TTL for non-critical reference data.
+
 ---
 
 ## 9. Dirty Checking — How Hibernate Detects Changes
@@ -715,25 +734,109 @@ public class AuditLog {
 
 ---
 
-## 10. Flush Modes
+## 10. Flush vs Commit — How Hibernate Writes to the Database
 
-Flush = Hibernate writing pending changes from session to DB (not committing).
+These two are the most confused concepts in JPA entity management. **Flush writes SQL to the DB connection. Commit ends the transaction and makes those writes durable.** They are not the same operation, and conflating them causes real bugs.
+
+### 10.1 What `flush()` Actually Does
+
+```
+flush():
+  1. Hibernate walks the persistence context, dirty-checks every managed entity
+     against its snapshot.
+  2. For every change (new entity, changed field, removed entity), Hibernate
+     generates the corresponding SQL (INSERT/UPDATE/DELETE).
+  3. Those SQL statements are SENT to the DB over the current JDBC Connection,
+     inside the CURRENT transaction.
+  4. The transaction is NOT ended. Locks acquired by those statements are
+     still held. Nothing is durable yet — a rollback after flush() undoes
+     everything that was just flushed.
+```
+
+```java
+@Transactional
+public void demo() {
+    Product p = em.find(Product.class, 1L);
+    p.setPrice(new BigDecimal("50"));
+
+    em.flush();
+    // UPDATE products SET price=50 WHERE id=1   <- SQL sent to DB now
+    // But: another transaction querying "products" still does NOT see price=50
+    //      (assuming READ_COMMITTED or higher) because THIS transaction hasn't committed.
+
+    throw new RuntimeException("rollback!");
+    // Even though flush() already sent the UPDATE, the rollback undoes it.
+    // flush() is NOT "save permanently" — it is "send pending SQL now".
+}
+```
+
+### 10.2 What `commit()` Actually Does
+
+```
+commit() (triggered by @Transactional method returning normally):
+  1. Triggers a FINAL flush() first (if not already flushed and FlushMode != MANUAL) —
+     any remaining dirty entities are synced to DB.
+  2. Sends COMMIT to the database — the transaction's changes become durable
+     and visible to other transactions (per isolation level).
+  3. Releases DB locks held by the transaction.
+  4. Spring closes the EntityManager (for a transaction-scoped persistence context) —
+     all previously-managed entities become DETACHED.
+  5. Second-level cache entries are updated/invalidated for changed entities.
+```
+
+> **The single most important distinction:** *Flush* = "run the SQL now, inside this still-open transaction." *Commit* = "end the transaction, make it permanent, and detach everything." You can flush many times inside one transaction; you commit (or rollback) exactly once.
+
+### 10.3 Flush Ordering — the Action Queue
+
+Within a single flush, Hibernate does NOT execute statements in the order you called `persist()`/`remove()`/setters. It batches them into an internal **action queue** and executes in this fixed order, regardless of code order:
+
+```
+1. All entity INSERTS       (in the order entities were persist()-ed)
+2. All entity UPDATES
+3. All collection REMOVALS
+4. All collection element deletions, updates, insertions
+5. All collection (re)creations/insertions
+6. All entity DELETES       (in the order entities were remove()-d)
+```
+
+```java
+// Why this matters — a classic FK constraint interview trap:
+@Transactional
+public void createOrderWithItems() {
+    LineItem item = new LineItem(product, 2, price);
+    Order order = new Order();
+    order.addItem(item);           // item.setOrder(order) — item references order
+
+    em.persist(item);               // called FIRST in code...
+    em.persist(order);               // ...but Hibernate still INSERTs Order before LineItem
+    // because entity type insert ORDER in the action queue follows dependency
+    // resolution + persist() call order PER TYPE, not raw code-line order.
+    // (In practice: always rely on cascade from the parent, not manual ordering,
+    // to avoid FK-violation surprises.)
+}
+```
+
+### 10.4 Flush Modes — Controlling *When* Auto-Flush Happens
 
 ```java
 // FlushMode.AUTO (default):
-//   Hibernate flushes BEFORE executing a query if the query might be affected
-//   by pending changes. Also flushes on commit.
+//   Hibernate flushes BEFORE executing a JPQL/Criteria query if that query
+//   might be affected by pending changes in the persistence context.
+//   Also always flushes right before commit.
 
 // FlushMode.COMMIT:
-//   Only flushes on explicit commit. Queries might see stale data.
-//   Useful for read-heavy transactions to avoid unnecessary flushes.
+//   Only flushes on explicit commit (or explicit em.flush()). Queries run
+//   BEFORE that point may see stale data relative to unflushed changes.
+//   Useful for read-heavy transactions to avoid unnecessary flush overhead.
 
 // FlushMode.MANUAL:
-//   Never auto-flushes. Must call em.flush() explicitly.
-//   Used for special scenarios like read-only reporting transactions.
+//   NEVER auto-flushes — not even on commit for some providers' interpretation
+//   (Spring's readOnly=true relies on this to guarantee zero writes).
+//   Must call em.flush() explicitly if you truly need to write.
 
 // FlushMode.ALWAYS:
-//   Flushes before every query. Safe but slow.
+//   Flushes before EVERY query, even ones clearly unrelated to pending changes.
+//   Safe, but the most overhead — rarely used.
 
 // Setting flush mode:
 em.setFlushMode(FlushModeType.COMMIT);
@@ -742,6 +845,63 @@ em.setFlushMode(FlushModeType.COMMIT);
 @Transactional(readOnly = true)
 // readOnly=true sets FlushMode.MANUAL (never flushes) + read-only connection hint
 ```
+
+### 10.5 Gotcha — Native Queries Do NOT Trigger Auto-Flush by Default
+
+```java
+@Transactional
+public void nativeQueryGotcha() {
+    Product product = em.find(Product.class, 1L);
+    product.setStockCount(0);
+    // Pending change — NOT yet flushed (FlushMode.AUTO hasn't fired yet
+    // because no JPQL/Criteria query has run)
+
+    // Native SQL query — Hibernate CANNOT analyze which tables it touches,
+    // so it does NOT auto-flush before running it (unlike JPQL/Criteria)
+    List<Object[]> rows = em.createNativeQuery(
+        "SELECT * FROM products WHERE stock_count = 0"
+    ).getResultList();
+    // Returns EMPTY — the pending UPDATE hasn't been sent to the DB yet!
+
+    // Fix: flush explicitly before any native query that depends on pending changes
+    em.flush();
+    List<Object[]> rows2 = em.createNativeQuery(
+        "SELECT * FROM products WHERE stock_count = 0"
+    ).getResultList();
+    // Now returns the row — UPDATE was flushed first
+}
+```
+
+> Spring Data JPA's `@Query(nativeQuery = true)` has the same limitation. If a native query needs to see changes made earlier in the same transaction, either call `em.flush()` first, or use `@Modifying(flushAutomatically = true)`.
+
+### 10.6 Transaction Synchronization — `beforeCommit` / `afterCommit` Hooks
+
+Spring's transaction infrastructure exposes hooks around the flush/commit boundary — useful for cache invalidation or event publishing that must only run if the commit actually succeeds:
+
+```java
+@Component
+public class CacheSyncListener {
+
+    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
+    public void beforeCommit(OrderPlacedEvent event) {
+        // runs AFTER the final flush, but BEFORE the DB commit —
+        // still part of the same transaction; can still cause a rollback if it throws
+    }
+
+    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void afterCommit(OrderPlacedEvent event) {
+        // runs strictly AFTER the transaction has committed and is durable —
+        // safe place for cache eviction, sending emails, publishing to a message queue
+        cache.evict(event.orderId());
+    }
+}
+```
+
+> **Interview framing:** "Why would you evict a cache entry `AFTER_COMMIT` instead of right when the entity changes?" → because the entity's change is only flushed SQL until the transaction actually commits; if you evict the cache immediately and the transaction later rolls back, the cache is now *wrong* (empty/stale) relative to the still-unchanged DB row. `AFTER_COMMIT` guarantees the DB state and the cache invalidation happen only when the write is truly durable.
+
+> **Summary — the core mental model:** `persist()`/`remove()`/setter changes → staged in the persistence context (no SQL yet) → **flush** sends SQL to the DB on the open connection/transaction (repeatable, non-final) → **commit** ends the transaction, makes it durable, releases locks, and detaches all managed entities (happens once, at the very end).
 
 ---
 
@@ -1744,7 +1904,355 @@ int deactivateExpired(@Param("cutoff") Instant cutoff);
 
 ---
 
-## 25. Common Interview Questions
+## 25. Hibernate Envers — Entity Auditing & Versioning
+
+```java
+// build.gradle / pom.xml: add hibernate-envers dependency
+
+@Entity
+@Audited                          // enables full history tracking for this entity
+@Table(name = "products")
+public class Product {
+    @Id @GeneratedValue private Long id;
+    private String name;
+    private BigDecimal price;
+
+    @NotAudited                   // exclude noisy/irrelevant fields from history
+    private Instant lastViewedAt;
+}
+
+// Hibernate creates a shadow table: products_AUD(id, REV, REVTYPE, name, price)
+// REV      -> revision number (FK to REVINFO table)
+// REVTYPE  -> 0=ADD, 1=MOD, 2=DEL
+// REVINFO  -> auto-generated table: id (revision number), timestamp
+
+// Custom revision entity — attach who made the change
+@Entity
+@RevisionEntity(AuditListener.class)
+public class CustomRevisionEntity extends DefaultRevisionEntity {
+    private String username;
+}
+
+public class AuditListener implements RevisionListener {
+    @Override
+    public void newRevision(Object revisionEntity) {
+        CustomRevisionEntity rev = (CustomRevisionEntity) revisionEntity;
+        rev.setUsername(SecurityContextHolder.getContext().getAuthentication().getName());
+    }
+}
+
+// Querying history
+AuditReader reader = AuditReaderFactory.get(em);
+
+// All revisions of a specific entity
+List<Number> revisions = reader.getRevisions(Product.class, productId);
+
+// Entity state as of a specific revision
+Product asOfRev5 = reader.find(Product.class, productId, 5);
+
+// Full history query with AuditQuery (Criteria-like API)
+List<Object[]> history = reader.createQuery()
+    .forRevisionsOfEntity(Product.class, false, true)
+    .add(AuditEntity.id().eq(productId))
+    .addOrder(AuditEntity.revisionNumber().desc())
+    .getResultList();
+
+for (Object[] row : history) {
+    Product entity = (Product) row[0];
+    DefaultRevisionEntity revEntity = (DefaultRevisionEntity) row[1];
+    RevisionType type = (RevisionType) row[2];   // ADD, MOD, DEL
+}
+```
+
+> **When to use Envers vs `@CreatedDate`/`@LastModifiedDate`:** Auditing fields (`createdAt`, `updatedBy`) only tell you the *last* change. Envers keeps a **full history of every revision** — required for compliance (who changed the price and when, across all changes), rollback-to-a-point-in-time, and diffing entity states over time.
+>
+> **Interview tip:** Envers works by hooking into Hibernate's event system (`PostInsertEventListener`, etc.) — it doesn't need `@Transactional` changes, but it does add a write to the `_AUD` table on every INSERT/UPDATE/DELETE, so write-heavy tables see extra I/O.
+
+---
+
+## 26. `@NaturalId` — Business Key Lookups
+
+```java
+@Entity
+public class Product {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @NaturalId(mutable = false)      // mutable = true if the business key can change
+    @Column(name = "sku", nullable = false, unique = true)
+    private String sku;
+
+    private String name;
+}
+
+// Lookup by natural id — checks first/second-level cache by SKU, not just PK
+Session session = em.unwrap(Session.class);
+Product product = session.bySimpleNaturalId(Product.class).load("SKU-001");
+
+// Or with the fluent API for composite natural ids
+Product product = session.byNaturalId(Product.class)
+    .using("sku", "SKU-001")
+    .load();
+```
+
+> **Why it matters:** Without `@NaturalId`, looking up an entity by a business key (`findBySku`) always goes to the DB (or requires a query-cache entry keyed by SKU). `@NaturalId` lets Hibernate maintain a natural-id-to-PK mapping in the second-level cache, so repeated lookups by SKU avoid a DB round trip entirely — provided the second-level cache is enabled.
+> Interview framing: "How do you cache entity lookups by a non-PK unique column?" → `@NaturalId` + second-level cache, not a manual `@Cacheable` query.
+
+---
+
+## 27. `@Immutable` — Read-Only Entities
+
+```java
+@Entity
+@Immutable                     // Hibernate never issues UPDATE for this entity
+@Table(name = "countries")
+public class Country {
+    @Id
+    private String code;
+    private String name;
+}
+```
+
+> `@Immutable` (Hibernate-specific) tells Hibernate this entity's state **never changes** after being loaded — Hibernate skips dirty-checking entirely for it (no snapshot stored, no comparison on flush), which reduces memory and CPU overhead. Attempting to modify and flush a field on an `@Immutable` entity is silently ignored — no exception, no SQL.
+>
+> Different from `@Column(updatable = false)` (which applies per-field) and different from `@Cacheable(CacheConcurrencyStrategy.READ_ONLY)` (which is about the *second-level cache*, not dirty-checking). Use `@Immutable` for reference/lookup data: countries, currencies, static enums stored as tables.
+
+---
+
+## 28. `@SecondaryTable` — Mapping One Entity to Multiple Tables
+
+```java
+@Entity
+@Table(name = "products")
+@SecondaryTable(
+    name = "product_seo_metadata",
+    pkJoinColumns = @PrimaryKeyJoinColumn(name = "product_id")
+)
+public class Product {
+    @Id @GeneratedValue private Long id;
+
+    @Column(table = "products")           // default table — can be omitted
+    private String name;
+
+    @Column(name = "meta_title", table = "product_seo_metadata")
+    private String metaTitle;
+
+    @Column(name = "meta_description", table = "product_seo_metadata")
+    private String metaDescription;
+}
+// INSERT/UPDATE writes to BOTH tables in the same transaction, joined internally
+// SELECT joins products + product_seo_metadata automatically on product_id
+```
+
+> Use when a legacy schema splits one logical entity across two physical tables (e.g., a "core" table and a rarely-queried "detail"/"metadata" table) and you don't want to model it as a separate `@OneToOne` entity. Trade-off: every load/save touches both tables — for truly optional/rarely-accessed data, a real `@OneToOne(fetch = LAZY)` association is usually cleaner.
+
+---
+
+## 29. Multi-Tenancy Strategies
+
+Three approaches Hibernate supports natively for SaaS-style tenant isolation:
+
+```
+DATABASE strategy:
+  Each tenant has a completely separate database / connection pool.
+  Hibernate resolves the correct DataSource per request via
+  a MultiTenantConnectionProvider.
+  Best isolation, most infrastructure overhead.
+
+SCHEMA strategy:
+  All tenants share one database, but each has its own schema.
+  Hibernate switches the schema on the connection per request.
+  Good isolation, moderate overhead — most common choice.
+
+DISCRIMINATOR strategy:
+  All tenants share the same tables; a tenant_id column
+  discriminates rows. Hibernate injects "AND tenant_id = ?"
+  into every query automatically.
+  Least isolation, least overhead, easiest to implement.
+```
+
+```java
+// Discriminator-based (simplest) — application.yml
+spring:
+  jpa:
+    properties:
+      hibernate:
+        multiTenancy: DISCRIMINATOR
+        tenant_identifier_resolver: com.app.TenantIdentifierResolver
+
+@Entity
+@Table(name = "products")
+@TenantId                          // Hibernate 6+ annotation — auto-filters by tenant
+public class Product {
+    @Id @GeneratedValue private Long id;
+    private String tenantId;       // populated automatically, filtered automatically
+    private String name;
+}
+
+// Resolve current tenant from request context (e.g., subdomain, JWT claim)
+public class TenantIdentifierResolver implements CurrentTenantIdentifierResolver<String> {
+    @Override
+    public String resolveCurrentTenantIdentifier() {
+        return TenantContext.getCurrentTenant();   // set by a filter/interceptor per request
+    }
+    @Override
+    public boolean validateExistingCurrentSessions() { return true; }
+}
+```
+
+> **Interview framing:** "How would you isolate tenant data in a multi-tenant SaaS app?" — answer with the three strategies and their trade-off: DISCRIMINATOR is cheap but relies on every query correctly filtering (a bug here leaks data across tenants); SCHEMA/DATABASE push isolation to the infrastructure layer, safer but heavier operationally (migrations must run per-schema/per-database).
+
+---
+
+## 30. `@Formula` — Computed Read-Only Columns
+
+```java
+@Entity
+public class Order {
+    @Id @GeneratedValue private Long id;
+
+    @OneToMany(mappedBy = "order")
+    private List<LineItem> items;
+
+    // Computed by the DATABASE on every SELECT — not stored, not writable
+    @Formula("(SELECT COALESCE(SUM(li.quantity * li.unit_price), 0) " +
+             "FROM line_items li WHERE li.order_id = id)")
+    private BigDecimal computedTotal;
+
+    // Simple formula referencing this entity's own columns
+    @Formula("first_name || ' ' || last_name")
+    private String fullName;
+}
+```
+
+> `@Formula` runs the SQL expression as part of the `SELECT` (as a computed column) every time the entity loads — never written to, never included in `INSERT`/`UPDATE`. Useful for denormalized/derived values you don't want to keep in sync manually (e.g., a running total) at the cost of a slightly more expensive query. Contrast with `@Transient` + `@PostLoad` (computed in Java after loading) — `@Formula` pushes the computation to the DB instead.
+
+---
+
+## 31. HQL vs JPQL
+
+```
+JPQL (Jakarta Persistence Query Language):
+  The STANDARD query language defined by the JPA spec.
+  Portable across providers (Hibernate, EclipseLink, OpenJPA).
+
+HQL (Hibernate Query Language):
+  Hibernate's OWN query language — a strict SUPERSET of JPQL.
+  Everything valid in JPQL is valid in HQL, but HQL adds extras:
+    - Implicit polymorphism ("FROM Object" queries all entities)
+    - More built-in functions (STR(), CAST(), EXTRACT(), etc.)
+    - INSERT ... SELECT statements (not in JPA spec)
+    - Support for Hibernate-specific types and filters
+
+em.createQuery("...")           -> parsed as JPQL (portable subset)
+session.createQuery("...")      -> parsed as HQL (full Hibernate feature set)
+
+// HQL-only: bulk insert-select (no JPA equivalent)
+session.createMutationQuery(
+    "INSERT INTO ArchivedOrder (id, total) SELECT o.id, o.total FROM Order o WHERE o.status = 'CLOSED'"
+).executeUpdate();
+```
+
+> In a Spring Boot app using `EntityManager`/Spring Data, you are always writing JPQL (or `@Query` JPQL) even though Hibernate is the engine underneath — you only reach for HQL-specific syntax by unwrapping `Session` via `em.unwrap(Session.class)`.
+
+---
+
+## 32. Batch Insert/Update — JDBC Batching Mechanics
+
+```yaml
+spring:
+  jpa:
+    properties:
+      hibernate:
+        jdbc:
+          batch_size: 50           # group up to 50 statements per DB round-trip
+          order_inserts: true      # reorder INSERTs by entity type for larger batches
+          order_updates: true      # same for UPDATEs
+        batch_versioned_data: true # allow batching for @Version entities (Hibernate 5.2+)
+```
+
+```java
+@Transactional
+public void bulkInsert(List<Product> products) {
+    for (int i = 0; i < products.size(); i++) {
+        em.persist(products.get(i));
+
+        // Flush + clear every batch_size to actually send the batch to the DB
+        // and prevent first-level cache growth
+        if (i > 0 && i % 50 == 0) {
+            em.flush();
+            em.clear();
+        }
+    }
+}
+```
+
+**Why `GenerationType.IDENTITY` breaks batching:**
+```
+With IDENTITY:
+  Hibernate needs the DB-generated ID immediately after each INSERT
+  (to populate the Java object and register it in the persistence context).
+  This forces Hibernate to execute + read back EVERY INSERT individually
+  -> hibernate.jdbc.batch_size is silently ignored for INSERTs on IDENTITY entities.
+
+With SEQUENCE + allocationSize:
+  Hibernate pre-fetches a block of IDs (e.g., 50 at a time) with ONE
+  "select nextval(...)" call, assigns them in memory, and can then batch
+  all 50 INSERTs together in one JDBC batch.
+  -> This is why interviewers ask "why is SEQUENCE preferred for bulk inserts?"
+```
+
+> **Verifying batching actually happens:** enable `logging.level.org.hibernate.SQL=DEBUG` plus a JDBC-level batch logger (e.g., datasource-proxy or `hibernate.generate_statistics`) — if inserts appear as separate round-trips despite setting `batch_size`, the entity is almost always using `IDENTITY`.
+
+---
+
+## 33. Hibernate `Interceptor` & `StatementInspector`
+
+Lower-level hooks than `@EntityListeners` — operate across *all* entities, not one class.
+
+```java
+// Interceptor — intercept entity state changes globally
+public class AuditInterceptor extends EmptyInterceptor {
+    @Override
+    public boolean onFlushDirty(Object entity, Object id, Object[] currentState,
+                                 Object[] previousState, String[] propertyNames, Type[] types) {
+        if (entity instanceof Auditable) {
+            int idx = Arrays.asList(propertyNames).indexOf("updatedAt");
+            currentState[idx] = Instant.now();
+            return true;   // state was modified
+        }
+        return false;
+    }
+}
+
+// Register (Hibernate-native bootstrap, or via Spring bean + hibernate.session_factory.interceptor)
+
+// StatementInspector — inspect/modify every SQL statement before execution
+public class TenantStatementInspector implements StatementInspector {
+    @Override
+    public String inspect(String sql) {
+        // e.g., log every statement, or rewrite for tenant filtering / query logging
+        log.debug("SQL: {}", sql);
+        return sql;
+    }
+}
+```
+
+```yaml
+spring:
+  jpa:
+    properties:
+      hibernate:
+        session_factory:
+          statement_inspector: com.app.TenantStatementInspector
+```
+
+> **Interview framing:** `@PrePersist`/`@PreUpdate` (JPA callbacks) are per-entity and declared on the entity itself. `Interceptor`/`StatementInspector` are Hibernate-native, cross-cutting, and can inspect/modify *any* entity or raw SQL — used for generic audit logging, global soft-delete filtering, or SQL-level tenant isolation without touching every entity class.
+
+---
+
+## 34. Common Interview Questions
 
 **Q1: What is the Hibernate first-level cache? Can it be disabled?**
 
@@ -1797,10 +2305,18 @@ With a `List` (an ordered `@OneToMany`), Hibernate tracks element positions. For
 
 ---
 
-## 26. Common Pitfalls & Gotchas
+**Q9: What is the difference between `flush()` and `commit()`? Does a rollback undo a flush?**
+
+`flush()` synchronizes the persistence context with the database — it dirty-checks every managed entity and sends the resulting `INSERT`/`UPDATE`/`DELETE` statements over the current JDBC connection, **inside the still-open transaction**. It does not end the transaction, does not release locks, and does not make the change visible to other transactions. `commit()` does a final flush (if needed), then ends the transaction: it makes the changes durable, releases locks, and (in Spring) closes the persistence context, detaching all managed entities. Yes — a rollback after `flush()` undoes the flushed SQL too, because the statements were only ever executed within the (still uncommitted) transaction. This is why `flush()` is often described as "send the SQL now" rather than "save permanently."
+
+---
+
+## 35. Common Pitfalls & Gotchas
 
 | Pitfall | What goes wrong | Fix |
 |---------|----------------|-----|
+| **Assuming `flush()` = permanently saved** | A rollback after `em.flush()` undoes the flushed SQL too — flush only sends statements within the still-open transaction | Only `commit()` (transaction success) makes changes durable; don't treat `flush()` as a safety checkpoint |
+| **Native query not seeing pending changes** | Native SQL queries don't trigger Hibernate's auto-flush (unlike JPQL/Criteria), so uncommitted in-memory changes are invisible to them | Call `em.flush()` explicitly before a native query that depends on earlier changes in the same transaction, or use `@Modifying(flushAutomatically = true)` |
 | **`open-session-in-view` enabled (Spring Boot default)** | Lazy loading works anywhere → hidden N+1 bugs, connection held for full request | Set `spring.jpa.open-in-view=false`, use DTO projections or explicit fetching |
 | **`@ManyToOne` default is EAGER** | Loading any entity with a `@ManyToOne` eagerly loads the related entity — even when not needed | Always explicitly set `fetch = FetchType.LAZY` on `@ManyToOne` and `@OneToOne` |
 | **N+1 with `@OneToMany`** | Accessing a LAZY collection inside a loop fires N queries | Use `JOIN FETCH`, `@EntityGraph`, or `@BatchSize` |
@@ -1819,7 +2335,7 @@ With a `List` (an ordered `@OneToMany`), Hibernate tracks element positions. For
 
 ---
 
-## 27. Summary — Quick Revision
+## 36. Summary — Quick Revision
 
 - **Entity lifecycle:** Transient → Persistent (tracked, dirty-checked) → Detached (not tracked) → Removed (scheduled DELETE). Only persistent entities participate in dirty checking.
 - **Dirty checking:** Hibernate stores a snapshot on load; compares on flush; generates UPDATE for changed fields only. No explicit `save()` needed for persistent entities.

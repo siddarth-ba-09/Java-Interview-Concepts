@@ -1671,7 +1671,340 @@ public class PaymentService {
 
 ---
 
-## 16. Common Interview Questions
+## 16. Composite Primary Keys — `@IdClass` vs `@EmbeddedId`
+
+```java
+// ─── Option 1: @EmbeddedId (preferred — the key is a first-class value object) ──
+@Embeddable
+public class OrderItemId implements Serializable {
+    private Long orderId;
+    private Long productId;
+
+    // MUST override equals/hashCode — JPA uses these to compare composite keys
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof OrderItemId that)) return false;
+        return Objects.equals(orderId, that.orderId) && Objects.equals(productId, that.productId);
+    }
+    @Override
+    public int hashCode() { return Objects.hash(orderId, productId); }
+}
+
+@Entity
+@Table(name = "order_items")
+public class OrderItem {
+    @EmbeddedId
+    private OrderItemId id;
+
+    @MapsId("orderId")                      // maps part of the embedded id to the FK
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "order_id")
+    private Order order;
+
+    @MapsId("productId")
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "product_id")
+    private Product product;
+
+    private int quantity;
+}
+
+// Usage
+OrderItemId id = new OrderItemId(orderId, productId);
+OrderItem item = em.find(OrderItem.class, id);
+
+// ─── Option 2: @IdClass (key fields duplicated on the entity itself) ────────────
+public class OrderItemKey implements Serializable {
+    private Long order;      // MUST match field name/type of the @Id fields below
+    private Long product;
+    // equals/hashCode required here too
+}
+
+@Entity
+@IdClass(OrderItemKey.class)
+@Table(name = "order_items")
+public class OrderItem {
+    @Id
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "order_id")
+    private Order order;
+
+    @Id
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "product_id")
+    private Product product;
+
+    private int quantity;
+}
+
+// Usage — must construct the separate key class
+OrderItemKey key = new OrderItemKey(orderId, productId);
+OrderItem item = em.find(OrderItem.class, key);
+```
+
+| | `@EmbeddedId` | `@IdClass` |
+|---|---|---|
+| Key representation | Single embedded field (`id.orderId`) | Duplicated `@Id` fields directly on entity |
+| JPQL access | `WHERE oi.id.orderId = :id` | `WHERE oi.order.id = :id` (more natural) |
+| Reusability | Key class reusable as a value object elsewhere | Tied to this entity only |
+| Boilerplate | Less duplication | Field duplication between entity and key class |
+| Preferred when | Key has real domain identity (e.g., used as a DTO too) | Simpler entities, key fields already exist as `@Id` |
+
+> **Interview tip:** Both require the key class to be `Serializable`, implement `equals()`/`hashCode()`, and have a no-arg constructor. `@MapsId` is the standard way to derive part of an `@EmbeddedId` from a `@ManyToOne` relationship instead of duplicating the FK as a plain field.
+
+---
+
+## 17. Entity `equals()` and `hashCode()` — Correct Implementation
+
+This is one of the most misunderstood areas of JPA — get it wrong and `HashSet`/`HashMap` behavior silently breaks.
+
+```java
+// ❌ WRONG — using Lombok @Data or @EqualsAndHashCode on all fields
+@Entity
+@Data   // generates equals/hashCode from ALL fields, including mutable ones
+public class Product {
+    @Id private Long id;
+    private String name;      // if this changes after the entity is in a HashSet,
+    private BigDecimal price;  // the entity becomes "lost" in the set (wrong bucket)
+}
+
+// ❌ WRONG — using id in equals/hashCode directly
+@Override
+public boolean equals(Object o) {
+    if (!(o instanceof Product p)) return false;
+    return Objects.equals(id, p.id);
+    // Before persist(), id is null -> ALL transient entities are "equal" to each other
+    // and collide in the same HashSet bucket (hashCode() also 0/constant when id is null)
+}
+
+// ✅ CORRECT — business key (natural, immutable, always present)
+@Entity
+public class Product {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false, unique = true)
+    private final String sku;   // immutable business key — set once at construction
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Product product)) return false;   // NOT getClass() check — allows proxies
+        return Objects.equals(sku, product.sku);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(sku);   // based only on the immutable business key
+    }
+}
+
+// ✅ ALTERNATIVE — for entities with NO natural business key: use a constant hashCode
+@Override
+public int hashCode() {
+    return getClass().hashCode();   // constant -> always same bucket, equals() does the real work
+}
+@Override
+public boolean equals(Object o) {
+    if (this == o) return true;
+    if (!(o instanceof Product product)) return false;
+    // fall back to id comparison, but only when both are persistent
+    return id != null && id.equals(product.id);
+}
+```
+
+> **Why `instanceof` and not `o.getClass() == this.getClass()`?** Hibernate often returns **proxies** (subclasses generated at runtime) instead of the exact entity class for lazy associations. `instanceof` works correctly with `Product$HibernateProxy`; a strict `getClass()` equality check fails for proxy instances even when comparing the "same" logical entity.
+>
+> **Why not just use `id`?** Before `persist()`, `id` is `null` for all new entities — if `hashCode()` depends on `id`, every transient entity hashes to the same bucket (or `0`), and if you add a transient entity to a `HashSet` and then persist it (`id` becomes populated), its hash code changes — the `Set` can no longer find it (it's now in the wrong bucket). This is the single most common cause of "why did my entity silently disappear from a Set/Map" bugs.
+
+---
+
+## 18. JPA Static Metamodel — Type-Safe Criteria API
+
+The Criteria API examples elsewhere use `root.get("fieldName")` — a **string literal**, so typos are only caught at runtime. The JPA **static metamodel** (generated by an annotation processor) gives compile-time-checked field references instead.
+
+```xml
+<!-- Maven: generates <Entity>_ classes at build time -->
+<dependency>
+    <groupId>org.hibernate.orm</groupId>
+    <artifactId>hibernate-jpamodelgen</artifactId>
+    <scope>provided</scope>
+</dependency>
+```
+
+```java
+// Hibernate's annotation processor generates this at compile time from @Entity Product:
+@StaticMetamodel(Product.class)
+public class Product_ {
+    public static volatile SingularAttribute<Product, Long> id;
+    public static volatile SingularAttribute<Product, String> name;
+    public static volatile SingularAttribute<Product, BigDecimal> price;
+    public static volatile SingularAttribute<Product, Category> category;
+    public static volatile ListAttribute<Product, LineItem> items;
+}
+
+// Usage — compile-time safe, refactor-safe (renaming the field breaks the build, not prod)
+CriteriaBuilder cb = em.getCriteriaBuilder();
+CriteriaQuery<Product> cq = cb.createQuery(Product.class);
+Root<Product> root = cq.from(Product.class);
+
+cq.where(cb.greaterThan(root.get(Product_.price), new BigDecimal("100")));
+//                       ^^^^^^^^^^^^^^^^^^^^^^^^ typo-proof, IDE-navigable
+
+cq.orderBy(cb.asc(root.get(Product_.name)));
+```
+
+> **Interview framing:** "How do you avoid stringly-typed bugs in the Criteria API?" → the static metamodel. It's the standard follow-up to any Criteria API question, and shows awareness that `root.get("naem")` (typo) is a **runtime** `IllegalArgumentException`, not a compile error, unless the metamodel is used.
+
+---
+
+## 19. Bean Validation Integration (`jakarta.validation`)
+
+JPA providers automatically run Bean Validation on entities **at flush time** (`@PrePersist`/`@PreUpdate` boundary) if `hibernate-validator` is on the classpath — even without calling `@Valid` explicitly.
+
+```java
+@Entity
+public class Product {
+    @Id @GeneratedValue private Long id;
+
+    @NotBlank(message = "SKU is required")
+    @Size(max = 50)
+    private String sku;
+
+    @NotNull
+    @DecimalMin(value = "0.0", inclusive = false, message = "Price must be positive")
+    private BigDecimal price;
+
+    @Email
+    private String supplierEmail;
+}
+
+// This throws ConstraintViolationException automatically on flush/commit —
+// no @Valid annotation needed, because Hibernate wires bean validation into
+// the PreInsertEventListener / PreUpdateEventListener chain.
+Product invalid = new Product();
+invalid.setSku("");            // violates @NotBlank
+em.persist(invalid);
+em.flush();  // throws jakarta.validation.ConstraintViolationException here
+```
+
+```yaml
+# Disable automatic validation (e.g., if using @Valid at the controller layer only)
+spring:
+  jpa:
+    properties:
+      jakarta.persistence.validation.mode: none   # NONE | CALLBACK | AUTO (default)
+```
+
+> **Gotcha:** This validation happens **inside the transaction**, at flush time — which can be *after* your service method already did other work. A `ConstraintViolationException` thrown during a bulk save can roll back changes that seemed unrelated. Prefer validating at the API boundary (`@Valid` on controller DTOs) as the primary defense, and treat entity-level Bean Validation as a last-resort safety net.
+
+---
+
+## 20. Transaction Manager Types
+
+```
+JpaTransactionManager:
+  Used when your app talks to a SINGLE JPA-managed DataSource.
+  Wraps EntityManager + JDBC Connection in one PlatformTransactionManager.
+  Default choice for a typical Spring Boot + Spring Data JPA app.
+
+DataSourceTransactionManager:
+  Used for plain JDBC (JdbcTemplate) without JPA.
+  Cannot participate in the SAME transaction as a JpaTransactionManager
+  unless you're on JTA.
+
+JtaTransactionManager:
+  Used when a single transaction must span MULTIPLE resources —
+  e.g., two different databases, or a database + a JMS queue —
+  requiring two-phase commit (XA transactions).
+  Needs an XA-capable connection pool/driver and an application server
+  or embedded transaction manager (Atomikos, Bitronix, Narayana).
+
+ChainedTransactionManager (Spring Data Commons, deprecated in newer Spring):
+  Chains multiple PlatformTransactionManagers to approximate
+  "best effort" multi-resource transactions WITHOUT true XA/2PC —
+  each resource commits independently in sequence; NOT atomic across
+  resources (a failure in the second commit does not roll back the first).
+```
+
+```java
+// Explicit configuration — single DataSource (most common)
+@Bean
+public PlatformTransactionManager transactionManager(EntityManagerFactory emf) {
+    return new JpaTransactionManager(emf);
+}
+
+// Two DataSources needing true atomicity — requires JTA + XA driver
+@Bean
+public PlatformTransactionManager transactionManager() {
+    return new JtaTransactionManager();   // backed by Atomikos/Narayana, etc.
+}
+```
+
+> **Interview framing:** "Your service saves an `Order` to Postgres and publishes a message to a JMS queue in the same method — how do you guarantee both happen atomically or neither does?" → JTA with an XA transaction manager (true 2PC), OR (more common in modern systems) the **outbox pattern**: write the order + an "event to publish" row in the *same* local JPA transaction, then a separate poller/CDC process publishes the message — avoiding distributed transactions entirely.
+
+---
+
+## 21. `TypedQuery` vs `Query`
+
+```java
+// Query — untyped, returns raw Object / Object[], requires casting
+Query query = em.createQuery("SELECT p FROM Product p WHERE p.active = true");
+List<Object> results = query.getResultList();
+Product p = (Product) results.get(0);           // unsafe cast
+
+// TypedQuery<T> — compile-time-checked result type, no casting needed
+TypedQuery<Product> typedQuery = em.createQuery(
+    "SELECT p FROM Product p WHERE p.active = true", Product.class
+);
+List<Product> products = typedQuery.getResultList();  // already Product, no cast
+
+// Native queries are always the untyped Query unless you specify a result class:
+Query nativeQuery = em.createNativeQuery("SELECT * FROM products");        // Object[] rows
+Query nativeTyped  = em.createNativeQuery("SELECT * FROM products", Product.class); // entities
+```
+
+> Always prefer `createQuery(jpql, ResultType.class)` (returns `TypedQuery<T>`) over the raw `createQuery(jpql)` — it avoids unchecked casts and catches result-type mismatches earlier. `Query` is mainly relevant for bulk `UPDATE`/`DELETE` (`executeUpdate()`, which doesn't return entities) or when using multi-select `Object[]` projections without a DTO.
+
+---
+
+## 22. `@OrderColumn` vs `@OrderBy`
+
+```java
+// @OrderBy — sorts on SELECT using an ORDER BY clause; does NOT persist ordering
+@Entity
+public class Order {
+    @OneToMany(mappedBy = "order")
+    @OrderBy("createdAt ASC")            // JPQL-like clause, resolved at query time
+    private List<LineItem> items;
+}
+// Every time the collection loads: SELECT ... ORDER BY created_at ASC
+// Reordering the Java List in memory does NOT persist a new order
+
+// @OrderColumn — persists an explicit index/position column in the child table
+@Entity
+public class Playlist {
+    @OneToMany(mappedBy = "playlist", cascade = CascadeType.ALL, orphanRemoval = true)
+    @OrderColumn(name = "position")      // adds/manages a "position" INT column
+    private List<Track> tracks = new ArrayList<>();
+}
+// Table: tracks(id, playlist_id, position, ...)
+// Reordering the List and flushing DOES persist the new position values
+// Removing an item from the middle triggers UPDATEs to re-sequence subsequent positions
+```
+
+| | `@OrderBy` | `@OrderColumn` |
+|---|---|---|
+| Storage | No extra column — sort is computed at query time | Persists an explicit index column |
+| Reordering in Java | Not saved | Saved (with extra UPDATEs to shift positions) |
+| Use case | Sort by an existing business field (date, name) | True list semantics (drag-and-drop ordering, playlists) |
+| Cost | Cheap (just adds `ORDER BY`) | More writes — reordering can touch many rows |
+
+---
+
+## 23. Common Interview Questions
 
 **Q1: What is a persistence context? How long does it live in a Spring application?**
 
@@ -1721,7 +2054,7 @@ It sets the flush mode to `MANUAL` (or `NEVER`) on the Hibernate session — the
 
 ---
 
-## 17. JPA vs Hibernate — Which API to Use?
+## 24. JPA vs Hibernate — Which API to Use?
 
 ```
 Use JPA API (EntityManager, @Entity, @NamedQuery, etc.) for:
@@ -1745,7 +2078,7 @@ In practice:
 
 ---
 
-## 18. Common Pitfalls & Gotchas
+## 25. Common Pitfalls & Gotchas
 
 | Pitfall | What goes wrong | Fix |
 |---------|----------------|-----|
@@ -1769,7 +2102,7 @@ In practice:
 
 ---
 
-## 19. JPA Specification — Key Versions
+## 26. JPA Specification — Key Versions
 
 | Version | Key Additions |
 |---------|--------------|
@@ -1783,7 +2116,7 @@ In practice:
 
 ---
 
-## 20. `AttributeConverter` — Custom Type Mapping
+## 27. `AttributeConverter` — Custom Type Mapping
 
 ```java
 // Map a custom Java type to a DB column
@@ -1827,7 +2160,7 @@ private String socialSecurityNumber;  // stored encrypted in DB
 
 ---
 
-## 21. Summary — Quick Revision
+## 28. Summary — Quick Revision
 
 - **JPA is a specification.** Hibernate is the most common implementation. Spring Boot auto-configures Hibernate as the JPA provider.
 - **EntityManager lifecycle:** Created per transaction in Spring (`@PersistenceContext` injects a thread-safe proxy). Persistence context (first-level cache) lives for the transaction duration.

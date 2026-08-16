@@ -83,6 +83,156 @@ public interface PlatformTransactionManager {
 
 In a Spring Boot app, `DataSourceTransactionManagerAutoConfiguration` (for JDBC) or `JpaBaseConfiguration` (for JPA) automatically registers the correct `PlatformTransactionManager` bean. You rarely need to declare one manually.
 
+**Important:** this auto-configuration only fires when there is exactly **one** `DataSource` bean in the context. The moment you introduce a second `DataSource`, Boot backs off and you must wire everything (datasources, entity managers, transaction managers) yourself — see §2.3.
+
+---
+
+### 2.3 Multiple DataSources → Multiple Transaction Managers
+
+A single `PlatformTransactionManager` is bound to exactly **one** resource (one `DataSource`, or one `EntityManagerFactory`). The moment an application needs to talk to more than one database — a second business DB, a legacy DB, a per-tenant DB, a reporting replica with its own connection pool — you need **one transaction manager per resource**, and you must tell Spring which one each `@Transactional` method should use.
+
+#### 2.3.1 Why Boot Can't Guess Anymore
+
+With one `DataSource`, Boot knows unambiguously which resource `@Transactional` should manage. With two, there's no correct default — so `DataSourceAutoConfiguration` / `JpaBaseConfiguration` **back off entirely**. You lose the free `DataSource`, `EntityManagerFactory`, and `PlatformTransactionManager` beans and must declare all three, twice.
+
+#### 2.3.2 Configuration — Plain JDBC
+
+```java
+@Configuration
+public class MultiDataSourceConfig {
+
+    @Primary
+    @Bean(name = "customerDataSource")
+    @ConfigurationProperties(prefix = "app.datasource.customer")
+    public DataSource customerDataSource() {
+        return DataSourceBuilder.create().build();
+    }
+
+    @Bean(name = "orderDataSource")
+    @ConfigurationProperties(prefix = "app.datasource.order")
+    public DataSource orderDataSource() {
+        return DataSourceBuilder.create().build();
+    }
+
+    @Primary
+    @Bean(name = "customerTransactionManager")
+    public PlatformTransactionManager customerTransactionManager(
+            @Qualifier("customerDataSource") DataSource ds) {
+        return new DataSourceTransactionManager(ds);
+    }
+
+    @Bean(name = "orderTransactionManager")
+    public PlatformTransactionManager orderTransactionManager(
+            @Qualifier("orderDataSource") DataSource ds) {
+        return new DataSourceTransactionManager(ds);
+    }
+}
+```
+
+```properties
+app.datasource.customer.url=jdbc:postgresql://localhost:5432/customerdb
+app.datasource.customer.username=...
+app.datasource.order.url=jdbc:postgresql://localhost:5432/orderdb
+app.datasource.order.username=...
+```
+
+#### 2.3.3 Configuration — JPA (Two Persistence Units)
+
+Each `EntityManagerFactory` needs its own package scan (entities must not overlap) and its own `JpaTransactionManager`:
+
+```java
+@Configuration
+@EnableJpaRepositories(
+    basePackages = "com.acme.customer.repo",
+    entityManagerFactoryRef = "customerEntityManagerFactory",
+    transactionManagerRef   = "customerTransactionManager")
+public class CustomerJpaConfig {
+
+    @Bean
+    public LocalContainerEntityManagerFactoryBean customerEntityManagerFactory(
+            EntityManagerFactoryBuilder builder,
+            @Qualifier("customerDataSource") DataSource ds) {
+        return builder.dataSource(ds)
+            .packages("com.acme.customer.entity")
+            .persistenceUnit("customer")
+            .build();
+    }
+
+    @Bean
+    public PlatformTransactionManager customerTransactionManager(
+            @Qualifier("customerEntityManagerFactory") EntityManagerFactory emf) {
+        return new JpaTransactionManager(emf);
+    }
+}
+// Mirror this for "order" with a second @Configuration class / bean set.
+```
+
+#### 2.3.4 Selecting the Manager on `@Transactional`
+
+```java
+@Service
+public class CustomerService {
+    @Transactional("customerTransactionManager")   // or transactionManager = "..."
+    public void updateCustomer(Customer c) { ... }
+}
+
+@Service
+public class OrderService {
+    @Transactional("orderTransactionManager")
+    public void placeOrder(Order o) { ... }
+}
+```
+
+**Resolution rules Spring applies at proxy time:**
+
+| Situation | What happens |
+|---|---|
+| `@Transactional("beanName")` given | That exact `PlatformTransactionManager` bean is used. |
+| No qualifier, exactly one `PlatformTransactionManager` bean exists | That one is used (the old single-datasource case). |
+| No qualifier, multiple exist, one is `@Primary` | The `@Primary` one is used silently — easy to get wrong (see pitfall §13.9). |
+| No qualifier, multiple exist, none `@Primary` | `NoUniqueBeanDefinitionException` thrown **at the first invocation**, not at startup. |
+
+#### 2.3.5 The Critical Gotcha — No Atomicity Across Managers
+
+This is the part interviewers actually probe for: **two `@Transactional` methods that use different transaction managers are NOT part of the same atomic unit, no matter what propagation you set.**
+
+```java
+@Service
+public class OnboardingService {
+
+    @Autowired private CustomerService customerService;   // uses customerTransactionManager
+    @Autowired private OrderService orderService;          // uses orderTransactionManager
+
+    @Transactional("customerTransactionManager")
+    public void onboardAndOrder(Customer c, Order o) {
+        customerService.save(c);      // participates in THIS transaction (same manager) — OK
+        orderService.placeOrder(o);   // different manager! Spring cannot join it —
+                                       // it silently starts a brand-new, independent
+                                       // physical transaction on orderDataSource.
+        // If placeOrder(o) throws AFTER customerService.save(c) already committed
+        // (or is later committed when onboardAndOrder returns), the customer row
+        // is NOT rolled back. You now have a half-committed business operation.
+    }
+}
+```
+
+**Why this happens:** `PlatformTransactionManager.getTransaction()` only knows how to suspend/resume/join transactions it manages itself. When the AOP interceptor sees that the currently active transaction was opened by a *different* manager than the one required by the method being called, it cannot participate — it has no choice but to open an independent transaction on the new manager (behavior similar to `REQUIRES_NEW`, but here it's forced, not chosen).
+
+**Options to actually get atomicity across two datasources:**
+
+| Approach | Notes |
+|---|---|
+| **Merge to one DataSource / schema** | Simplest fix if both "databases" are really just separate schemas on the same DB server — use one connection, one transaction manager. |
+| **JTA / XA (2PC)** | Use `JtaTransactionManager` with an XA-capable pool (Atomikos, Bitronix, Narayana) and XA-wrapped datasources. Gives true atomic commit/rollback across both resources, at the cost of the 2PC overhead and complexity described in §10.2. |
+| **SAGA / outbox pattern** | Treat it as a distributed transaction problem, not a local one: each service commits its own local transaction and publishes an event; failures trigger compensating actions. Preferred in modern microservice architectures — see §10.3. |
+| **Manual compensation** | Wrap the second call in try/catch and manually undo the first operation's effect (e.g., call a compensating `customerService.undo(c)` in the catch block). Fragile, but sometimes pragmatic for two legacy datasources you can't merge and can't justify XA for. |
+
+**Rule of thumb:** if a single business operation *must* be all-or-nothing across two datasources, you need either one physical database, JTA/XA, or an explicit compensation strategy — a plain `@Transactional` boundary alone will not give you that guarantee once two different transaction managers are involved.
+
+#### 2.3.6 Not the Same Problem: `AbstractRoutingDataSource`
+
+Don't confuse "multiple transaction managers for multiple databases" with **read/write splitting** via `AbstractRoutingDataSource` (routing reads to a replica, writes to the primary). That pattern uses a *single* logical `DataSource` (and therefore a single transaction manager) that internally switches the physical connection based on a `ThreadLocal` key — it's a connection-routing concern, not a multi-transaction-manager concern, and it does not have the cross-manager atomicity problem described above.
+
 ---
 
 ## 3. Declarative Transactions — @Transactional
@@ -367,6 +517,81 @@ public void outer() {
 ```
 
 **Fix:** Either let the exception propagate, use `REQUIRES_NEW` for `inner()`, or check `TransactionAspectSupport.currentTransactionStatus().isRollbackOnly()`.
+
+---
+
+### 6.5 How the Rollback Decision Is Actually Made (Mechanism)
+
+The rollback decision is **not** made by the `DataSource` or the database — it's made entirely by Spring's AOP interceptor, before the database is even told anything.
+
+```
+TransactionInterceptor.invoke()
+  └── invokeWithinTransaction(method, targetClass, invocation)
+        ├── tx = createTransactionIfNecessary()
+        ├── try {
+        │      retVal = invocation.proceedWithInvocation();   // your method body runs
+        │   } catch (Throwable ex) {
+        │      completeTransactionAfterThrowing(txInfo, ex);  // ← decision happens HERE
+        │      throw ex;
+        │   }
+        └── commitTransactionAfterReturning(txInfo);          // only if no Throwable escaped
+```
+
+`completeTransactionAfterThrowing` calls `txInfo.getTransactionAttribute().rollbackOn(ex)`, which by default is:
+
+```java
+// DefaultTransactionAttribute.rollbackOn(Throwable)
+return (ex instanceof RuntimeException || ex instanceof Error);
+```
+
+**Key implications of this mechanism:**
+- The interceptor can only react to a `Throwable` that **actually propagates out of the proxied method call**. If your code catches it and doesn't rethrow, the interceptor never sees it (§6.4).
+- The check is purely **type-based** (`instanceof` against `rollbackFor`/`noRollbackFor` classes) — it has no idea whether the exception is "serious"; a caught-and-rethrown `RuntimeException` looks identical to an uncaught one.
+- Rollback is decided **before** `commit()`/`rollback()` is invoked on the `PlatformTransactionManager` — so at that point in time, most SQL for the transaction may already be sitting un-flushed in Hibernate's session or the JDBC batch buffer, waiting for the `rollback()` call to discard it.
+
+---
+
+### 6.6 Errors Spring Transactions Cannot Handle (and Why)
+
+Because the mechanism above depends entirely on **the proxy observing a thrown exception on the calling thread, before the method returns**, several categories of failure fall outside what `@Transactional` can ever detect:
+
+| Failure Category | Why Spring Can't Handle It |
+|---|---|
+| **Exceptions in a manually spawned thread** (`new Thread(...).start()`, raw `ExecutorService.submit()` inside a `@Transactional` method) | The transaction context lives in a `ThreadLocal` on the *calling* thread (§14.4/§15.3). The spawned thread doesn't have that `ThreadLocal`, isn't wrapped by the proxy, and any exception it throws happens on its own call stack — the proxy on the original thread has already returned and possibly committed by the time the new thread fails. |
+| **`@Async` methods** | Same root cause: `@Async` methods run on a separate executor thread. If the async method is `void`, the exception is *swallowed by the framework* — it never reaches any caller and is only visible via a registered `AsyncUncaughtExceptionHandler`. If it returns `Future`/`CompletableFuture`, the exception is captured *inside* the future object and is silently ignored unless you call `.get()`, `.join()`, or attach `.exceptionally()`/`.handle()`. |
+| **Swallowed exceptions** (§6.4) | The interceptor never sees a `Throwable` that was caught and not rethrown — from its point of view, the method returned normally, so it commits. |
+| **Commit-time / flush-time failures** | Hibernate often defers the actual `INSERT`/`UPDATE` SQL (and constraint checks) until flush, which can happen at `commit()` time, **after** your method body already returned successfully. The exception (e.g., a constraint violation) is thrown from inside `PlatformTransactionManager.commit()`, not from your method — your method's own `try/catch` never runs, because it already returned before the failure occurred. |
+| **Self-invocation** (§11.2) | `this.innerMethod()` never goes through the proxy at all, so there's no interceptor watching that call for exceptions in the first place. |
+| **Non-Spring-managed beans** (§13.3) | If the object was created with `new` instead of coming from the Spring context, there is no proxy wrapping it — `@Transactional` is inert metadata with nothing reading it. |
+| **JVM-fatal `Error`s after the connection is already broken** (`OutOfMemoryError` during a network partition, container OOM-kill, etc.) | Spring will still *attempt* `rollback()`, but if the underlying connection is already dead, that rollback call itself throws — see below. |
+
+**What happens when the rollback/commit call itself fails:**
+
+```java
+// If commit() or rollback() throws (e.g., connection already closed by the DB/network),
+// Spring wraps it — your original business exception can end up secondary:
+org.springframework.transaction.TransactionSystemException: 
+    Could not roll back JPA transaction; nested exception is ...
+```
+
+This is important in production debugging: the exception a caller ultimately sees may be `TransactionSystemException`, not the original business exception, because the failure happened while Spring was trying to clean up after the *first* failure.
+
+**A commonly misunderstood ordering:** a `@ControllerAdvice`/`@ExceptionHandler` at the web layer runs **after** the service-layer transaction has already been committed or rolled back. The `@Transactional` proxy is innermost (around the service method), so by the time the exception bubbles up to the controller layer, the rollback decision is already final — the controller advice cannot influence it, only react to it (e.g., shape the HTTP response).
+
+---
+
+### 6.7 How to Make Spring Handle These Cases
+
+| Problem | Fix |
+|---|---|
+| Work in a manually spawned thread needs to be transactional / rolled back with the caller | Don't spawn raw threads for transactional work. Call a separate `@Transactional` Spring bean method instead (proper proxy, own connection) or, if the work should only run after the outer transaction is safely committed, use `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)` (§14.1). |
+| `@Async` method exceptions are disappearing | For `void` async methods, register a custom `AsyncUncaughtExceptionHandler` via `AsyncConfigurer#getAsyncUncaughtExceptionHandler()` so failures are at least logged/alerted. For `CompletableFuture` return types, always attach `.exceptionally(...)` or `.handle(...)` at the call site instead of relying on the framework. |
+| Exception is caught and swallowed but rollback is still needed | Either let it propagate, or explicitly call `TransactionAspectSupport.currentTransactionStatus().setRollbackOnly()` in the `catch` block before continuing — this tells Spring to roll back even though no exception escapes. |
+| Commit-time / flush-time failures aren't caught where expected | Don't assume a `try/catch` around your service call inside the method itself is enough — wrap the *caller* of the transactional method (e.g., at the boundary that invokes the proxy), or register a `TransactionSynchronization.afterCompletion(int status)` callback (§14.4) to react to failures that surface at commit. |
+| Checked exceptions should trigger rollback | Use `rollbackFor = { MyCheckedException.class }` (or `Exception.class`) — see §6.2. Alternatively, wrap the checked exception in a `RuntimeException` before it leaves the method. |
+| Self-invocation means exceptions in the inner call are never evaluated for rollback | Extract the inner method to a separate Spring-managed bean so a real proxy sits around it (§11.2). |
+| A bean's `@Transactional` methods appear to never roll back at all | Confirm the bean is actually retrieved from the Spring context (constructor/field injection), not instantiated with `new` (§13.3). |
+| Need to guarantee cleanup even when `TransactionSystemException` masks the real cause | Log/inspect the *cause chain* (`getRootCause()` / `getMostSpecificCause()`) rather than the top-level exception, since the real failure is nested inside it. |
 
 ---
 
@@ -923,14 +1148,16 @@ public void createOrder(CreateOrderCommand cmd) {
 **Problem:** Spring silently ignores `@Transactional` on private or final methods (CGLIB cannot proxy them).  
 **Fix:** Make the method `public` and non-final, or (better) refactor so the transaction boundary is on a public method.
 
-### 13.9 Multiple Transaction Managers — Wrong One Used
+### 13.9 Multiple Transaction Managers — Wrong One Used / Partial Commit
 
-**Problem:** App has JpaTransactionManager and JmsTransactionManager. `@Transactional` with no qualifier uses the primary one — JMS operations don't participate.  
-**Fix:** Use the `transactionManager` attribute:
+**Problem:** App has multiple `PlatformTransactionManager` beans (e.g., one per `DataSource`, or `JpaTransactionManager` + `JmsTransactionManager`). `@Transactional` with no qualifier resolves to the `@Primary` one — the other resource's operations silently run in their own, separate transaction (or none at all).  
+**Fix:** Always qualify explicitly when more than one manager exists:
 ```java
 @Transactional("jmsTransactionManager")
 public void sendMessage(String msg) { ... }
 ```
+
+**Deeper trap:** even when you *do* qualify correctly, calling a method that uses a **different** transaction manager from within an already-active transaction does **not** join that transaction — Spring cannot span two managers with one atomic unit, so it opens an independent transaction on the second manager. If that second call fails after the first has committed, you get a **partial commit** with no automatic compensation. Full explanation, config example, and mitigation options (merge datasources, JTA/XA, SAGA/outbox, manual compensation) are in [§2.3](#2-spring-transaction-abstraction).
 
 ### 13.10 Optimistic Lock Version Not Exposed in API
 
@@ -1095,6 +1322,18 @@ This is the programmatic equivalent of `NESTED` propagation.
 
 ---
 
+**Q: What errors/exceptions can `@Transactional` never detect, and why?**
+
+> Anything the AOP proxy never sees as a `Throwable` propagating out of the intercepted method call. Concretely: exceptions thrown on a manually spawned thread or inside an `@Async` method (different thread, no access to the caller's transaction `ThreadLocal`, and `@Async void` methods swallow exceptions unless an `AsyncUncaughtExceptionHandler` is registered); exceptions caught and not rethrown inside the method; failures during self-invocation (the call never goes through the proxy); and failures on beans that were `new`-ed instead of retrieved from the Spring context (no proxy at all). The fix in each case is to make sure the failure actually propagates through a real Spring-managed proxy on the same thread — extract to a separate bean, avoid raw thread spawning for transactional work, don't swallow exceptions, and attach `.exceptionally()`/an `AsyncUncaughtExceptionHandler` for async paths.
+
+---
+
+**Q: What happens if the failure occurs during commit itself, not inside your business method?**
+
+> Hibernate frequently defers SQL and constraint checks until flush, which can happen at `commit()` time — after your method has already returned normally. If that flush fails, the exception is thrown from inside `PlatformTransactionManager.commit()`, not from your method body, so a local `try/catch` around your business logic never sees it. If the rollback triggered by that failure also fails (e.g., the connection is already broken), Spring wraps everything in a `TransactionSystemException`, which can mask the original business exception as its cause. You handle this by inspecting the cause chain (`getMostSpecificCause()`) and/or registering a `TransactionSynchronization.afterCompletion()` callback rather than relying purely on method-local exception handling.
+
+---
+
 ### 15.2 Isolation & Locking
 
 **Q: What is the difference between optimistic and pessimistic locking?**
@@ -1170,6 +1409,12 @@ This is the programmatic equivalent of `NESTED` propagation.
 **Q: Can you have multiple `@Transactional` annotations on the same method?**
 
 > No. Only one `@Transactional` annotation is effective per method. You can use `transactionManager` attribute to specify which transaction manager to use. For participating in multiple transactions, use programmatic transaction management.
+
+---
+
+**Q: How do you handle an application with multiple DataSources, and can you guarantee atomicity across them?**
+
+> Each `DataSource` needs its own `PlatformTransactionManager` (`DataSourceTransactionManager` or `JpaTransactionManager`), and Boot's auto-configuration backs off once there's more than one `DataSource` — you wire them manually and select the right one per method with `@Transactional("beanName")`. Critically, plain `@Transactional` does **not** give you atomicity across two different managers: if a method using `transactionManagerA` calls into code using `transactionManagerB`, Spring cannot join the two — it opens a second, independent physical transaction, so one can commit while the other rolls back. True cross-datasource atomicity requires JTA/XA (`JtaTransactionManager` with an XA-capable pool like Atomikos), or you avoid the problem architecturally with the SAGA/outbox pattern, accepting eventual consistency instead of a distributed 2PC.
 
 ---
 

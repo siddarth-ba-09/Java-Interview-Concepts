@@ -1668,7 +1668,242 @@ public Product updateProduct(Product detachedProduct) {
 
 ---
 
-## 22. Common Interview Questions
+## 22. `Persistable<ID>` — Fixing the `save()` New-vs-Merge Problem
+
+```java
+// The problem: SimpleJpaRepository.save() decides persist() vs merge() like this:
+//   if (entityInformation.isNew(entity)) em.persist(entity);
+//   else em.merge(entity);
+// "isNew" defaults to: true if the @Id field is null.
+//
+// This breaks for:
+//   - Client-assigned IDs (natural keys, UUIDs generated in Java before persist)
+//   - GenerationType.SEQUENCE ids pre-fetched before the entity is saved
+//   - Any entity where the @Id is non-null but the row doesn't exist yet
+//
+// Symptom: Spring Data calls merge() on a "new" entity -> Hibernate issues an
+// extra SELECT to check if the row exists before the INSERT -> wasted query,
+// or worse, treats a legitimately new entity as an update.
+
+@Entity
+public class Product implements Persistable<UUID> {
+
+    @Id
+    private UUID id = UUID.randomUUID();   // assigned in Java, never null
+
+    private String name;
+
+    @Transient                              // NOT persisted — tracks in-memory only
+    private boolean isNew = true;
+
+    @Override
+    public UUID getId() { return id; }
+
+    @Override
+    public boolean isNew() { return isNew; }
+
+    @PostLoad
+    @PostPersist
+    void markNotNew() {
+        this.isNew = false;   // once loaded or persisted, it's no longer "new"
+    }
+}
+// Now save() correctly calls em.persist() for brand-new entities
+// (isNew() == true) even though the @Id is already populated.
+```
+
+```java
+// Simpler alternative for entities with @Version — Spring Data can infer
+// "new" from the version field being null, no Persistable needed:
+@Entity
+public class Product {
+    @Id
+    private UUID id = UUID.randomUUID();
+
+    @Version
+    private Long version;   // null => new, non-null => existing (Spring Data detects this automatically)
+}
+```
+
+> **Interview framing:** "Why would `save()` issue an unexpected `SELECT` before an `INSERT`?" → the entity has a non-null, client-assigned `@Id` (UUID, natural key), so Spring Data's default `isNew()` check (based on `id == null`) thinks it's an update and calls `merge()`, which SELECTs first to check existence. Fix: implement `Persistable<ID>` with explicit `isNew()` tracking, or add a `@Version` field so Spring Data can infer newness from it instead.
+
+---
+
+## 23. Query by Example (QBE)
+
+```java
+public interface ProductRepository
+        extends JpaRepository<Product, Long>, QueryByExampleExecutor<Product> {
+}
+
+// Build a "probe" entity with only the fields you want to match
+Product probe = new Product();
+probe.setCategory(Category.ELECTRONICS);
+probe.setActive(true);
+// name, price, etc. left null -> ignored in the match by default
+
+ExampleMatcher matcher = ExampleMatcher.matching()
+    .withIgnoreNullValues()                                   // skip null probe fields (default)
+    .withMatcher("name", ExampleMatcher.GenericPropertyMatchers.contains().ignoreCase())
+    .withIgnorePaths("id", "createdAt");                       // never match on these
+
+Example<Product> example = Example.of(probe, matcher);
+
+List<Product> matches = productRepo.findAll(example);
+Page<Product> page = productRepo.findAll(example, PageRequest.of(0, 20));
+long count = productRepo.count(example);
+boolean anyMatch = productRepo.exists(example);
+```
+
+> **QBE vs `Specification` vs `@Query`:**
+> - **QBE** — quick, no code beyond building a probe object; good for simple "match these non-null fields" search forms. Cannot express ranges (`>`, `<`), `OR` logic, or joins well.
+> - **`Specification`** — full Criteria API power (ranges, joins, subqueries, `OR`/`NOT` composition); more code, but handles complex optional-filter search screens.
+> - **`@Query`** — best when the query shape is fixed and known at compile time; most readable and easiest to optimize/index for.
+>
+> QBE is the right answer when an interviewer asks for the *simplest* way to build a dynamic filter without writing a `Specification`.
+
+---
+
+## 24. Repository Events — `@DomainEvents` and `ApplicationEvents`
+
+Spring Data can automatically publish domain events staged on an aggregate root when it's saved.
+
+```java
+public class Order extends AbstractAggregateRoot<Order> {
+
+    private OrderStatus status;
+
+    public void markShipped() {
+        this.status = OrderStatus.SHIPPED;
+        registerEvent(new OrderShippedEvent(this.getId()));   // staged, not published yet
+    }
+}
+
+// Or manually with @DomainEvents / @AfterDomainEventPublication
+@Entity
+public class Order {
+    @Transient
+    private final List<Object> domainEvents = new ArrayList<>();
+
+    @DomainEvents
+    Collection<Object> domainEvents() { return domainEvents; }
+
+    @AfterDomainEventPublication
+    void clearEvents() { domainEvents.clear(); }
+
+    public void markShipped() {
+        this.status = OrderStatus.SHIPPED;
+        domainEvents.add(new OrderShippedEvent(this.getId()));
+    }
+}
+
+// Spring Data automatically publishes staged events when repository.save(order) is called
+// -> AFTER the entity is saved, BEFORE the transaction commits (still rollback-safe)
+
+@Component
+public class OrderShippedListener {
+    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void onShipped(OrderShippedEvent event) {
+        // guaranteed to run only if the transaction actually committed
+        notificationService.sendShippedEmail(event.orderId());
+    }
+}
+```
+
+> **Interview framing:** This is Spring Data's built-in mechanism for DDD-style aggregate roots to emit domain events without manually calling `ApplicationEventPublisher` inside the service layer. Combine with `@TransactionalEventListener(phase = AFTER_COMMIT)` so side effects (emails, external calls) only fire if the DB transaction actually succeeded — avoids "event published but transaction rolled back" bugs.
+
+---
+
+## 25. N+1 Detection Tooling
+
+Beyond `hibernate.generate_statistics` (already covered), production-grade N+1 detection typically uses a JDBC proxy that logs/counts every statement transparently:
+
+```xml
+<!-- datasource-proxy — wraps the DataSource, logs every SQL statement + batch size -->
+<dependency>
+    <groupId>net.ttddyy</groupId>
+    <artifactId>datasource-proxy</artifactId>
+</dependency>
+```
+
+```java
+@Bean
+public DataSource dataSource(DataSource original) {
+    return ProxyDataSourceBuilder.create(original)
+        .name("MyDS")
+        .logQueryBySlf4j(SLF4JLogLevel.DEBUG)
+        .countQuery()                          // logs query count per "unit" (e.g., per test)
+        .multiline()
+        .build();
+}
+```
+
+```java
+// p6spy — similar, driver-level proxy, config via spy.properties
+// Both let you assert "no more than N queries executed" in integration tests,
+// which is the most reliable, framework-agnostic way to catch N+1 regressions in CI
+// (as opposed to eyeballing SQL logs).
+
+@Test
+void shouldNotHaveNPlusOne() {
+    QueryCountHolder.clear();
+    orderService.findAllOrdersWithCustomers();
+    QueryCount count = QueryCountHolder.getGrandTotal();
+    assertThat(count.getSelect()).isLessThanOrEqualTo(2);
+}
+```
+
+> **Interview framing:** "How do you *prevent* N+1 regressions, not just detect them once?" → wire a query-counting assertion (via `datasource-proxy`/`p6spy` or Hibernate statistics) into integration tests so any PR that reintroduces N+1 fails CI automatically, rather than relying on manual SQL log review.
+
+---
+
+## 26. Read/Write Splitting with `AbstractRoutingDataSource`
+
+Ties together the `@Transactional(readOnly = true)` hint (already covered) with actually routing reads to a replica.
+
+```java
+public class ReadWriteRoutingDataSource extends AbstractRoutingDataSource {
+    @Override
+    protected Object determineCurrentLookupKey() {
+        boolean readOnly = TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+        return readOnly ? "replica" : "primary";
+    }
+}
+
+@Configuration
+public class DataSourceConfig {
+
+    @Bean
+    public DataSource routingDataSource(
+            @Qualifier("primaryDataSource") DataSource primary,
+            @Qualifier("replicaDataSource") DataSource replica) {
+
+        ReadWriteRoutingDataSource routingDs = new ReadWriteRoutingDataSource();
+        routingDs.setDefaultTargetDataSource(primary);
+        routingDs.setTargetDataSources(Map.of(
+            "primary", primary,
+            "replica", replica
+        ));
+        return routingDs;
+    }
+}
+
+// Usage — no repository code changes needed; routing is transparent
+@Transactional(readOnly = true)   // -> routed to "replica"
+public List<Product> findAll() { return productRepo.findAll(); }
+
+@Transactional                    // -> routed to "primary"
+public Product save(Product p) { return productRepo.save(p); }
+```
+
+> **Gotcha:** Replica lag means a write followed immediately by a read-your-own-write on the replica can return stale data. Common fixes: route specific "must be consistent" reads to primary explicitly, or use session/sticky routing for a short window after a write.
+>
+> **Interview framing:** This is the natural follow-up to "what does `readOnly=true` actually do" — the flag alone doesn't route anywhere; `AbstractRoutingDataSource` is the piece that turns the *hint* into actual infrastructure-level read/write splitting.
+
+---
+
+## 27. Common Interview Questions
 
 **Q1: What is the difference between `CrudRepository`, `JpaRepository`, and `JpaSpecificationExecutor`?**
 
@@ -1731,7 +1966,7 @@ Each `Specification` is a functional interface `(Root<T>, CriteriaQuery<?>, Crit
 
 ---
 
-## 23. Common Pitfalls & Gotchas
+## 28. Common Pitfalls & Gotchas
 
 | Pitfall | What goes wrong | Fix |
 |---------|----------------|-----|
@@ -1754,7 +1989,7 @@ Each `Specification` is a functional interface `(Root<T>, CriteriaQuery<?>, Crit
 
 ---
 
-## 24. Summary — Quick Revision
+## 29. Summary — Quick Revision
 
 - **Spring Data JPA = repository abstraction over JPA.** Write an interface extending `JpaRepository`; Spring generates the implementation at startup. Derived queries are parsed and validated at startup — fail fast.
 - **Always `@Transactional(readOnly=true)` on reads.** Sets `FlushMode.MANUAL` — no dirty checking, no accidental writes, read replica hint. Apply at service layer.
